@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, instant
+from ._win32 import ensure_dpi_aware
 from .act.backend import make_input_backend
 from .act.executor import Executor
 from .act.focus import find_windows_for_app, make_front_app
@@ -609,6 +610,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     # 2. Windows OS capabilities
     if sys.platform == "win32":
         try:
+            dpi_mode = ensure_dpi_aware()
+            if dpi_mode in ("per_monitor_v2", "per_monitor"):
+                print(f"  [ok]   dpi awareness: {dpi_mode}")
+            else:
+                print(f"  [warn] dpi awareness: {dpi_mode} (scaled monitors may offset coordinates)")
+        except Exception as exc:
+            print(f"  [warn] dpi awareness check failed: {exc}")
+        try:
             displays = list_displays()
             print(f"  [ok]   displays: {len(displays)} monitor(s)")
             try:
@@ -957,6 +966,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if sys.platform == "win32":
+        try:
+            ensure_dpi_aware()
+        except Exception:
+            pass
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:

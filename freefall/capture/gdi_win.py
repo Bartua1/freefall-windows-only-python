@@ -155,6 +155,7 @@ class WinWindowCaptureBackend:
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
         if sys.platform != "win32":
             raise CaptureError("WinWindowCaptureBackend requires Windows")
+        ensure_dpi_aware()
         from ..act.focus import find_windows_for_app
 
         wins = find_windows_for_app(self.target_app)

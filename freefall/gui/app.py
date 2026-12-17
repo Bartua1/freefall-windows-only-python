@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .._win32 import ensure_dpi_aware
 from ..act.backend import make_input_backend
 from ..act.executor import Executor
 from ..act.focus import find_windows_for_app, list_running_apps, make_front_app
@@ -129,6 +130,13 @@ class _OverlayManager:
 
 def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
     """Launch the pure-stdlib tkinter Control Panel."""
+    dpi_mode = "non_windows"
+    dpi_error: str | None = None
+    try:
+        dpi_mode = ensure_dpi_aware()
+    except Exception as exc:
+        dpi_error = str(exc)
+
     try:
         import tkinter as tk
         from tkinter import filedialog, messagebox, ttk
@@ -218,8 +226,10 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 found = list_displays()
                 if found:
                     return found
-            except Exception:
-                pass
+            except Exception as exc:
+                ui_queue.put(
+                    ("log", f"Warning: Windows display detection failed ({exc}); falling back to default geometry.")
+                )
         return fake_displays()
 
     def get_selected_display() -> tuple[DisplayGeometry | None, bool]:
@@ -348,6 +358,17 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
     refresh_apps()
     refresh_displays()
     on_target_changed()
+
+    if sys.platform == "win32" and not fake:
+        if dpi_error:
+            ui_queue.put(("log", f"Warning: could not configure Windows DPI awareness ({dpi_error})."))
+        elif dpi_mode not in ("per_monitor_v2", "per_monitor"):
+            ui_queue.put(
+                (
+                    "log",
+                    f"Warning: Windows locked DPI awareness to {dpi_mode}; click coordinates on scaled monitors may be offset.",
+                )
+            )
 
     screen_box.bind("<<ComboboxSelected>>", on_screen_selected)
     target_box.bind("<<ComboboxSelected>>", on_target_changed)
