@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+runs/
+.scratch/
+.DS_Store
+
+# Keep models/README.md tracked; ignore local Faster-Whisper model weights
+models/*
+!models/README.md

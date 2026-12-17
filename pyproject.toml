@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freefall-python"
+version = "1.0.0"
+description = "Pure-Python, zero-telemetry, bring-your-own-key voice-and-screen agent for Windows with offline Faster-Whisper"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "Freefall contributors" }]
+classifiers = [
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+]
+dependencies = [
+  "Pillow>=10.0.0",
+  "faster-whisper>=1.0.0",
+]
+
+[project.scripts]
+freefall = "freefall.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["freefall*"]

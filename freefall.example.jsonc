@@ -1,0 +1,48 @@
+{
+  // Bring Your Own Key (BYOK) OpenAI-compatible server configuration.
+  // Data only goes to the AI server URL you configure below.
+  "base_url": "https://your-ai-server.example.com/v1",
+  "model": "your-vision-model-id",
+
+  // Prefer setting your API key in an environment variable rather than storing it on disk:
+  "api_key_env": "FREEFALL_API_KEY",
+  // "api_key": "sk-...",
+
+  // Optional named provider profiles (selectable via --model profile:model_id)
+  "providers": {
+    "local-vllm": {
+      "base_url": "http://127.0.0.1:8000/v1",
+      "model": "qwen2.5-vl-7b",
+      "api_key_env": "LOCAL_VLLM_API_KEY"
+    }
+  },
+
+  // Optional HTTP/HTTPS proxy (leave null for direct connection; loopback always bypasses proxy)
+  "proxy": {
+    "http": null,
+    "https": null,
+    // "http": "http://user:pass@proxy.company.com:8080",
+    // "https": "http://user:pass@proxy.company.com:8080",
+    "no_proxy": "127.0.0.1,localhost,::1"
+  },
+  "verify_ssl": true,
+  "ca_bundle": "",
+  "timeout": 120,
+
+  // Local offline Faster-Whisper STT reading strictly from ./models/
+  "stt": "faster-whisper",
+  "models_dir": "./models",
+  "whisper_model": "auto",
+  "whisper_device": "cpu",
+  "whisper_compute_type": "int8",
+  "whisper_threads": 4,
+  "stt_language": "",
+
+  // Offline heuristic decider keeps safety judgments local by default.
+  // Set to "structured" to use your configured OpenAI endpoint for risk/completion decisions.
+  "decider": "local",
+
+  // Zero telemetry: local session JSONL recording is OFF by default.
+  "record_sessions": false,
+  "dry_run": true
+}
