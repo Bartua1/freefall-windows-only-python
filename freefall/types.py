@@ -33,6 +33,18 @@ class DisplayGeometry:
     height_pt: float
     scale: float = 1.0
     is_main: bool = True
+    name: str = ""
+    hardware_id: str = ""
+    brand: str = ""
+    model: str = ""
+    device_name: str = ""
+
+    def short_label(self) -> str:
+        """Human-friendly monitor label for pickers, logs, and border badges."""
+        suffix = " [Primary]" if self.is_main else ""
+        if self.name:
+            return f"Screen {self.display_id}: {self.name}{suffix}"
+        return f"Screen {self.display_id} ({int(self.width_pt)}x{int(self.height_pt)}){suffix}"
 
 
 @dataclass

@@ -136,7 +136,7 @@ class SessionBridge:
             display = DisplayGeometry(1, 0.0, 0.0, 1280.0, 720.0, 1.0, True)
             backend = make_backend(fake=True)
         else:
-            display = pick_display(self.config.display)
+            display = pick_display(self.config.display, self.config.display_uid)
             backend = make_backend(fake=False)
         self.capturer = Capturer(
             backend,

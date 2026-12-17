@@ -24,8 +24,17 @@ from .audio.utterance import is_stop
 from .audio.voice import VoicePipeline
 from .brain import Brain, BrainConfig, timing_table
 from .capture.capturer import Capturer
-from .capture.displays_win import list_displays, pick_display
+from .capture.displays_win import fake_displays, list_displays, pick_display, resolve_display
 from .capture.gdi_win import make_backend
+from .capture.highlight_win import (
+    DRY_RUN_COLOR,
+    GUIDE_COLOR,
+    LIVE_COLOR,
+    PREVIEW_COLOR,
+    ScreenHighlightHandle,
+    start_display_highlight,
+    start_rect_highlight,
+)
 from .capture.ring import FrameRing
 from .clock import ActionTiming, SessionClock
 from .config import (
@@ -36,6 +45,7 @@ from .config import (
     resolve_endpoint,
     save_global_config,
     save_project_config,
+    save_selected_display,
 )
 from .decide import get_decider
 from .elements import ElementStore
@@ -70,6 +80,10 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         val = getattr(args, attr, None)
         if val is not None:
             ov[key] = val
+    if getattr(args, "display", None) is not None:
+        ov["display_uid"] = ""
+    if getattr(args, "no_highlight", False):
+        ov["highlight_active_screen"] = False
     if getattr(args, "insecure", False):
         ov["verify_ssl"] = False
     if getattr(args, "record", False):
@@ -158,13 +172,44 @@ async def _run_once(
         if not fake and sys.platform != "win32":
             print("Note: non-Windows OS detected; using synthetic screen & dry-run backend.", file=sys.stderr)
             live = False
-        display = DisplayGeometry(1, 0.0, 0.0, 1280.0, 720.0, 1.0, True)
+        display = resolve_display(fake_displays(), cfg.display, cfg.display_uid)
         cap_backend = make_backend(fake=True)
     else:
-        display = pick_display(cfg.display)
+        display = pick_display(cfg.display, cfg.display_uid)
         cap_backend = make_backend(target_app=target_app, fake=False)
 
     elements_store = ElementStore() if target_app and sys.platform == "win32" and not fake else None
+    active_highlight: ScreenHighlightHandle | None = None
+    if cfg.highlight_active_screen:
+        mode_tag = "LIVE" if live else ("GUIDE" if guide else "DRY-RUN")
+        hl_color = LIVE_COLOR if live else (GUIDE_COLOR if guide else DRY_RUN_COLOR)
+        if target_app and sys.platform == "win32" and not fake:
+            wins = find_windows_for_app(target_app)
+            if wins:
+                wx, wy, ww, wh = wins[0]["rect"]
+                active_highlight = start_rect_highlight(
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    label=f"FREEFALL {mode_tag} • {target_app}",
+                    color_rgb=hl_color,
+                    exclude_from_capture=True,
+                )
+            else:
+                active_highlight = start_display_highlight(
+                    display,
+                    label=f"FREEFALL {mode_tag} • {display.short_label()}",
+                    color_rgb=hl_color,
+                    exclude_from_capture=True,
+                )
+        else:
+            active_highlight = start_display_highlight(
+                display,
+                label=f"FREEFALL {mode_tag} • {display.short_label()}",
+                color_rgb=hl_color,
+                exclude_from_capture=True,
+            )
 
     def _on_frame(frame) -> None:
         if elements_store is not None and target_app:
@@ -290,6 +335,8 @@ async def _run_once(
             print("\n" + timing_table(result.timings))
         return 0 if result.status in ("done", "asked") else 1
     finally:
+        if active_highlight is not None:
+            active_highlight.stop()
         if monitor is not None:
             monitor.stop()
         capturer.stop()
@@ -554,6 +601,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         try:
             displays = list_displays()
             print(f"  [ok]   displays: {len(displays)} monitor(s)")
+            try:
+                selected = resolve_display(displays, cfg.display, cfg.display_uid)
+                selected_id = selected.display_id
+            except Exception:
+                selected_id = None
+            for d in displays:
+                mark = " [selected]" if d.display_id == selected_id else ""
+                uid = f" uid={d.hardware_id}" if d.hardware_id else ""
+                print(f"         - {d.short_label()} at ({int(d.x)},{int(d.y)}){uid}{mark}")
         except Exception as exc:
             print(f"  [err]  displays: {exc}")
         from .audio.mic_win import probe_default_mic
@@ -654,6 +710,122 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _available_displays(*, fake: bool = False) -> list[DisplayGeometry]:
+    if not fake and sys.platform == "win32":
+        return list_displays()
+    return fake_displays()
+
+
+def _cmd_displays(args: argparse.Namespace) -> int:
+    fake = bool(getattr(args, "fake", False) or sys.platform != "win32")
+    displays = _available_displays(fake=fake)
+    if not displays:
+        print("No displays detected.", file=sys.stderr)
+        return 1
+
+    action = getattr(args, "displays_action", None) or "list"
+    if action == "list":
+        cfg = load_config(getattr(args, "config", None))
+        if cfg.display == 0 and not cfg.display_uid:
+            selected_id = None
+            print("Configured display: Auto (Follow Cursor)")
+        else:
+            try:
+                selected = resolve_display(displays, cfg.display, cfg.display_uid)
+                selected_id = selected.display_id
+            except Exception:
+                selected_id = None
+        for d in displays:
+            mark = " [selected]" if d.display_id == selected_id else ""
+            uid = f" uid={d.hardware_id}" if d.hardware_id else ""
+            print(f"  {d.display_id}: {d.short_label()} origin=({int(d.x)},{int(d.y)}){uid}{mark}")
+        return 0
+
+    if action == "highlight":
+        target_id = getattr(args, "display_id", None)
+        duration = max(0.05, float(getattr(args, "duration", 2.5)))
+        if target_id is not None:
+            try:
+                chosen = [resolve_display(displays, target_id, "")]
+            except RuntimeError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+        else:
+            chosen = displays
+        handles: list[ScreenHighlightHandle] = []
+        try:
+            for d in chosen:
+                print(f"Highlighting {d.short_label()} ({duration:.1f}s)...")
+                handles.append(
+                    start_display_highlight(
+                        d,
+                        label=d.short_label(),
+                        color_rgb=PREVIEW_COLOR,
+                        exclude_from_capture=True,
+                    )
+                )
+            time.sleep(duration)
+        finally:
+            for h in handles:
+                h.stop()
+        return 0
+
+    if action == "select":
+        target_id = getattr(args, "display_id", None)
+        use_global = bool(getattr(args, "use_global", False))
+        cfg_path = getattr(args, "config", None)
+        if target_id is None:
+            if not sys.stdin.isatty():
+                print("Specify a display_id (e.g. `freefall displays select 1` or `0` for Auto).", file=sys.stderr)
+                return 2
+            print("Available monitors:")
+            for d in displays:
+                print(f"  {d.display_id}: {d.short_label()} at ({int(d.x)},{int(d.y)})")
+            print("  0: Auto (Follow Cursor)")
+            print("Tip: enter `h <N>` to highlight a screen before selecting.")
+            while True:
+                raw = input("Select screen number [0..N or h <N>]: ").strip()
+                if not raw:
+                    print("Cancelled.")
+                    return 0
+                if raw.lower().startswith("h "):
+                    try:
+                        hl_id = int(raw[2:].strip())
+                        d = resolve_display(displays, hl_id, "")
+                    except Exception as exc:
+                        print(f"Invalid screen: {exc}")
+                        continue
+                    with start_display_highlight(d, label=f"Preview • {d.short_label()}", color_rgb=PREVIEW_COLOR):
+                        print(f"Highlighting {d.short_label()} for 2.0s...")
+                        time.sleep(2.0)
+                    continue
+                try:
+                    target_id = int(raw)
+                    break
+                except ValueError:
+                    print("Enter a valid integer or `h <N>`.")
+
+        if target_id == 0:
+            saved_path = save_selected_display(None, config_path=cfg_path, use_global=use_global)
+            print(f"Saved screen selection: Auto (Follow Cursor) -> {saved_path}")
+            return 0
+
+        try:
+            picked = resolve_display(displays, target_id, "")
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        saved_path = save_selected_display(picked, config_path=cfg_path, use_global=use_global)
+        print(f"Saved screen selection: {picked.short_label()} (uid={picked.hardware_id}) -> {saved_path}")
+        if sys.platform == "win32" and not fake:
+            with start_display_highlight(picked, label=f"Selected • {picked.short_label()}", color_rgb=PREVIEW_COLOR):
+                time.sleep(1.5)
+        return 0
+
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="freefall", description="Pure-Python BYOK Windows screen & voice agent")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -686,6 +858,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--yes", action="store_true", help="Skip initial live-mode confirmation prompt")
     r.add_argument("--target-app", help="Private mode: capture only this app's visible windows")
     r.add_argument("--display", type=int, help="1-based Windows display index (0 = cursor display)")
+    r.add_argument("--no-highlight", action="store_true", help="Disable active screen border highlight during run")
     r.add_argument("--fake", action="store_true", help="Use offline synthetic screen & fake:demo defaults")
     r.add_argument("--decider", help="Decider: local (default), structured, or fake")
     r.add_argument("--stt", help="STT backend: faster-whisper (default), off, or fake:<text>")
@@ -751,6 +924,25 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("replay", help="Print timing table from an opt-in local JSONL log")
     rp.add_argument("path")
 
+    # displays
+    dp = sub.add_parser("displays", help="List, highlight, and save selected Windows monitors")
+    dp.add_argument("--config", help="Path to freefall.json[c]")
+    dp.add_argument("--fake", action="store_true", help="Use synthetic dual-monitor layout")
+    dsub = dp.add_subparsers(dest="displays_action")
+    dlist = dsub.add_parser("list", help="List detected monitors")
+    dlist.add_argument("--config", default=argparse.SUPPRESS, help="Path to freefall.json[c]")
+    dlist.add_argument("--fake", action="store_true", default=argparse.SUPPRESS, help="Use synthetic dual-monitor layout")
+    dhl = dsub.add_parser("highlight", help="Highlight monitor borders on screen")
+    dhl.add_argument("display_id", nargs="?", type=int, help="Optional 1-based display ID (default: all monitors)")
+    dhl.add_argument("--duration", type=float, default=2.5, help="Highlight duration in seconds (default: 2.5)")
+    dhl.add_argument("--config", default=argparse.SUPPRESS, help="Path to freefall.json[c]")
+    dhl.add_argument("--fake", action="store_true", default=argparse.SUPPRESS, help="Use synthetic dual-monitor layout")
+    dsel = dsub.add_parser("select", help="Save the active monitor to freefall.json")
+    dsel.add_argument("display_id", nargs="?", type=int, help="1-based display ID, or 0 for Auto (Follow Cursor)")
+    dsel.add_argument("--global", dest="use_global", action="store_true", help="Save to global user config dir")
+    dsel.add_argument("--config", default=argparse.SUPPRESS, help="Path to freefall.json[c]")
+    dsel.add_argument("--fake", action="store_true", default=argparse.SUPPRESS, help="Use synthetic dual-monitor layout")
+
     return p
 
 
@@ -783,4 +975,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "replay":
         return _cmd_replay(args)
+    if args.command == "displays":
+        return _cmd_displays(args)
     return 2

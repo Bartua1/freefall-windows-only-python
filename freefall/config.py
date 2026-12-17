@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .redact import remember_env, remember_secret
+from .types import DisplayGeometry
 from .util import deep_merge, get_config_dir, get_data_dir, get_default_models_dir, parse_jsonc
 
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -119,6 +120,8 @@ class Config:
     heartbeat_s: float = 2.0
     ring_size: int = 8
     display: int = 0  # 0 = display under cursor, else 1-based monitor index
+    display_uid: str = ""  # persistent hardware ID/slug of selected monitor
+    highlight_active_screen: bool = True  # highlight screen border while capturing/running
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
     # Brain
@@ -594,3 +597,46 @@ def save_global_config(updates: dict[str, Any], *, global_config_dir: str | Path
 
 def save_project_config(directory: str | Path, updates: dict[str, Any]) -> Path:
     return save_config_file(Path(directory).resolve() / "freefall.json", updates)
+
+
+def resolve_save_config_path(
+    config_path: str | Path | None = None,
+    *,
+    directory: str | Path = ".",
+    global_config_dir: str | Path | None = None,
+) -> Path:
+    """Resolve the active JSON config path so saved settings aren't shadowed by higher-precedence files."""
+    if config_path is not None and str(config_path).strip():
+        candidate = Path(config_path).expanduser().resolve()
+        if candidate.suffix.lower() in (".json", ".jsonc", ""):
+            return candidate
+    env_cfg = os.environ.get("FREEFALL_CONFIG", "").strip()
+    if env_cfg:
+        candidate = Path(env_cfg).expanduser().resolve()
+        if candidate.suffix.lower() in (".json", ".jsonc"):
+            return candidate
+    proj_json = Path(directory).resolve() / "freefall.json"
+    if proj_json.is_file():
+        return proj_json
+    gdir = Path(global_config_dir).resolve() if global_config_dir else get_config_dir()
+    return gdir / "freefall.json"
+
+
+def save_selected_display(
+    display: DisplayGeometry | None,
+    *,
+    config_path: str | Path | None = None,
+    directory: str | Path = ".",
+    global_config_dir: str | Path | None = None,
+    use_global: bool = False,
+) -> Path:
+    """Persist the chosen display (or Auto when None) to `freefall.json`."""
+    updates = (
+        {"display": 0, "display_uid": ""}
+        if display is None
+        else {"display": int(display.display_id), "display_uid": display.hardware_id or ""}
+    )
+    if use_global:
+        return save_global_config(updates, global_config_dir=global_config_dir)
+    target = resolve_save_config_path(config_path, directory=directory, global_config_dir=global_config_dir)
+    return save_config_file(target, updates)

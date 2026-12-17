@@ -17,7 +17,7 @@ from typing import Any
 
 from ..act.backend import make_input_backend
 from ..act.executor import Executor
-from ..act.focus import list_running_apps, make_front_app
+from ..act.focus import find_windows_for_app, list_running_apps, make_front_app
 from ..act.interrupt import UserInputMonitor
 from ..app_notes import AppNotes
 from ..audio.faster_whisper_stt import discover_local_models
@@ -26,11 +26,27 @@ from ..audio.stt import make_stt
 from ..audio.utterance import clean_transcript, heard_speech
 from ..brain import Brain, BrainConfig
 from ..capture.capturer import Capturer
-from ..capture.displays_win import pick_display
+from ..capture.displays_win import fake_displays, list_displays, pick_display, resolve_display
 from ..capture.gdi_win import make_backend
+from ..capture.highlight_win import (
+    DRY_RUN_COLOR,
+    GUIDE_COLOR,
+    LIVE_COLOR,
+    PREVIEW_COLOR,
+    ScreenHighlightHandle,
+    highlight_display_once,
+    start_display_highlight,
+    start_rect_highlight,
+)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
-from ..config import Config, load_config, save_global_config
+from ..config import (
+    Config,
+    load_config,
+    resolve_save_config_path,
+    save_config_file,
+    save_selected_display,
+)
 from ..decide import get_decider
 from ..providers import get_provider
 from ..recorder import SessionRecorder
@@ -122,11 +138,26 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
     stop_flag = threading.Event()
     active_ks: dict[str, KillSwitch | None] = {"ks": None}
     ptt_state: dict[str, Any] = {"active": False, "stop": None, "frames": []}
+    preview_hl: dict[str, ScreenHighlightHandle | None] = {"h": None}
+    active_hl: dict[str, ScreenHighlightHandle | None] = {"h": None}
+    display_choices: list[tuple[str, DisplayGeometry | None]] = []
+
+    def stop_preview_highlight() -> None:
+        h = preview_hl["h"]
+        preview_hl["h"] = None
+        if h is not None:
+            h.stop()
+
+    def stop_active_highlight() -> None:
+        h = active_hl["h"]
+        active_hl["h"] = None
+        if h is not None:
+            h.stop()
 
     root = tk.Tk()
     root.title("Freefall — Windows Pure Python (Zero Telemetry)")
-    root.geometry("680x580")
-    root.minsize(560, 460)
+    root.geometry("700x610")
+    root.minsize(580, 480)
 
     overlay = _OverlayManager(root)
 
@@ -137,7 +168,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
     ttk.Label(top, textvariable=status_var, font=("Segoe UI", 9, "bold")).pack(side="left")
 
     # ---- Mode & Private Target App row
-    opts = ttk.Frame(root, padding=(10, 0, 10, 8))
+    opts = ttk.Frame(root, padding=(10, 0, 10, 6))
     opts.pack(fill="x")
 
     ttk.Label(opts, text="Mode:").pack(side="left")
@@ -162,8 +193,158 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 pass
         target_box["values"] = names
 
+    # ---- Whole Screen monitor selector + Highlight button row
+    screen_row = ttk.Frame(root, padding=(10, 0, 10, 8))
+    screen_row.pack(fill="x")
+
+    ttk.Label(screen_row, text="Screen:").pack(side="left")
+    screen_var = tk.StringVar()
+    screen_box = ttk.Combobox(screen_row, textvariable=screen_var, width=42, state="readonly")
+    screen_box.pack(side="left", padx=(4, 8), fill="x", expand=True)
+
+    def _current_displays() -> list[DisplayGeometry]:
+        if sys.platform == "win32" and not fake:
+            try:
+                found = list_displays()
+                if found:
+                    return found
+            except Exception:
+                pass
+        return fake_displays()
+
+    def get_selected_display() -> tuple[DisplayGeometry | None, bool]:
+        chosen_label = screen_var.get()
+        for label, disp in display_choices:
+            if label == chosen_label:
+                return disp, (disp is None)
+        return None, True
+
+    def resolve_effective_display() -> DisplayGeometry:
+        disp, is_auto = get_selected_display()
+        if not is_auto and disp is not None:
+            return disp
+        if sys.platform == "win32" and not fake:
+            try:
+                return pick_display(0)
+            except Exception:
+                pass
+        return _current_displays()[0]
+
+    def refresh_displays(*, preserve_current: bool = False) -> None:
+        nonlocal display_choices
+        prev_disp, prev_auto = get_selected_display() if preserve_current and display_choices else (None, False)
+        displays = _current_displays()
+        display_choices = [(d.short_label(), d) for d in displays]
+        display_choices.append(("Auto (Follow Cursor)", None))
+        screen_box["values"] = [label for label, _ in display_choices]
+
+        selected_label = display_choices[0][0]
+        if preserve_current:
+            if prev_auto:
+                selected_label = "Auto (Follow Cursor)"
+            elif prev_disp is not None:
+                try:
+                    matched = resolve_display(displays, prev_disp.display_id, prev_disp.hardware_id)
+                    selected_label = matched.short_label()
+                except Exception:
+                    pass
+        else:
+            if cfg.display == 0 and not cfg.display_uid:
+                selected_label = "Auto (Follow Cursor)" if len(displays) > 1 else displays[0].short_label()
+            else:
+                try:
+                    matched = resolve_display(displays, cfg.display, cfg.display_uid)
+                    selected_label = matched.short_label()
+                except Exception:
+                    selected_label = displays[0].short_label()
+        screen_var.set(selected_label)
+
+    def on_target_changed(_event=None) -> None:
+        chosen = target_var.get().strip()
+        is_whole = not chosen or chosen == "(Whole Screen)"
+        screen_box.configure(state="readonly" if is_whole else "disabled")
+
+    def on_screen_selected(_event=None) -> None:
+        nonlocal cfg
+        chosen, is_auto = get_selected_display()
+        try:
+            saved_path = save_selected_display(chosen, config_path=config_path)
+            cfg.display = 0 if chosen is None else int(chosen.display_id)
+            cfg.display_uid = "" if chosen is None else (chosen.hardware_id or "")
+            label = "Auto (Follow Cursor)" if is_auto or chosen is None else chosen.short_label()
+            log_line(f"Saved selected screen ({label}) to {saved_path}")
+        except Exception as exc:
+            log_line(f"Warning: could not save selected screen: {exc}")
+        stop_preview_highlight()
+        eff = resolve_effective_display()
+        preview_hl["h"] = highlight_display_once(
+            eff,
+            duration_s=2.0,
+            label=f"Selected • {eff.short_label()}",
+            color_rgb=PREVIEW_COLOR,
+            on_log=log_line,
+        )
+
+    def on_highlight_click() -> None:
+        stop_preview_highlight()
+        chosen_target = target_var.get().strip()
+        target_app = None if not chosen_target or chosen_target == "(Whole Screen)" else chosen_target
+        if target_app:
+            if sys.platform == "win32" and not fake:
+                wins = find_windows_for_app(target_app)
+                if wins:
+                    wx, wy, ww, wh = wins[0]["rect"]
+                    log_line(f"Highlighting window for {target_app} (2.5s)...")
+                    preview_hl["h"] = start_rect_highlight(
+                        wx,
+                        wy,
+                        ww,
+                        wh,
+                        label=f"Selected App • {target_app}",
+                        color_rgb=PREVIEW_COLOR,
+                        duration_s=2.5,
+                        exclude_from_capture=True,
+                        on_log=log_line,
+                    )
+                else:
+                    log_line(f"No visible window found for {target_app}.")
+                return
+            eff = resolve_effective_display()
+            log_line(f"Highlighting preview area for {target_app} on {eff.short_label()} (2.5s)...")
+            preview_hl["h"] = highlight_display_once(
+                eff,
+                duration_s=2.5,
+                label=f"Selected App • {target_app}",
+                color_rgb=PREVIEW_COLOR,
+                on_log=log_line,
+            )
+            return
+
+        eff = resolve_effective_display()
+        log_line(f"Highlighting {eff.short_label()} (2.5s)...")
+        preview_hl["h"] = highlight_display_once(
+            eff,
+            duration_s=2.5,
+            label=f"Selected • {eff.short_label()}",
+            color_rgb=PREVIEW_COLOR,
+            on_log=log_line,
+        )
+
+    def refresh_all() -> None:
+        refresh_apps()
+        refresh_displays(preserve_current=True)
+        on_target_changed()
+
     refresh_apps()
-    ttk.Button(opts, text="Refresh", command=refresh_apps).pack(side="left", padx=4)
+    refresh_displays()
+    on_target_changed()
+
+    screen_box.bind("<<ComboboxSelected>>", on_screen_selected)
+    target_box.bind("<<ComboboxSelected>>", on_target_changed)
+    target_box.bind("<KeyRelease>", on_target_changed)
+
+    ttk.Button(screen_row, text="Highlight", command=on_highlight_click).pack(side="left", padx=(0, 4))
+    ttk.Button(opts, text="Refresh", command=refresh_all).pack(side="left", padx=4)
     ttk.Button(opts, text="Settings...", command=lambda: open_settings()).pack(side="right")
 
     # ---- Prompt input & action buttons
@@ -187,6 +368,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
         chosen_mode = mode_var.get()
         chosen_target = target_var.get().strip()
         target_app = None if not chosen_target or chosen_target == "(Whole Screen)" else chosen_target
+        chosen_display, is_auto_display = get_selected_display()
 
         if chosen_mode == "live" and not fake:
             ok = messagebox.askyesno(
@@ -196,6 +378,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
             if not ok:
                 return
 
+        stop_preview_highlight()
         status_var.set(f"Running ({chosen_mode})...")
         log_line(f"--- Task ({chosen_mode}): {task_text} ---")
 
@@ -214,11 +397,52 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 guide = chosen_mode == "guide"
                 ring = FrameRing(size=cfg.ring_size)
                 if fake or sys.platform != "win32":
-                    display = DisplayGeometry(1, 0.0, 0.0, 1280.0, 720.0, 1.0, True)
+                    if not is_auto_display and chosen_display is not None:
+                        display = chosen_display
+                    else:
+                        display = resolve_display(fake_displays(), cfg.display, cfg.display_uid)
                     cap_backend = make_backend(fake=True)
                 else:
-                    display = pick_display(cfg.display)
+                    if not is_auto_display and chosen_display is not None:
+                        display = pick_display(chosen_display.display_id, chosen_display.hardware_id)
+                    else:
+                        display = pick_display(cfg.display, cfg.display_uid)
                     cap_backend = make_backend(target_app=target_app, fake=False)
+
+                if cfg.highlight_active_screen:
+                    hl_color = LIVE_COLOR if live else (GUIDE_COLOR if guide else DRY_RUN_COLOR)
+                    mode_tag = chosen_mode.upper()
+                    if target_app and sys.platform == "win32" and not fake:
+                        wins = find_windows_for_app(target_app)
+                        if wins:
+                            wx, wy, ww, wh = wins[0]["rect"]
+                            active_hl["h"] = start_rect_highlight(
+                                wx,
+                                wy,
+                                ww,
+                                wh,
+                                label=f"FREEFALL {mode_tag} • {target_app}",
+                                color_rgb=hl_color,
+                                exclude_from_capture=True,
+                                on_log=log_line,
+                            )
+                        else:
+                            active_hl["h"] = start_display_highlight(
+                                display,
+                                label=f"FREEFALL {mode_tag} • {display.short_label()}",
+                                color_rgb=hl_color,
+                                exclude_from_capture=True,
+                                on_log=log_line,
+                            )
+                    else:
+                        active_hl["h"] = start_display_highlight(
+                            display,
+                            label=f"FREEFALL {mode_tag} • {display.short_label()}",
+                            color_rgb=hl_color,
+                            exclude_from_capture=True,
+                            on_log=log_line,
+                        )
+
                 capturer = Capturer(
                     cap_backend, display, clock, ring, fps=cfg.fps, max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality
                 )
@@ -284,6 +508,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
             except Exception as exc:
                 log_line(f"Error: {exc}")
             finally:
+                stop_active_highlight()
                 if monitor is not None:
                     monitor.stop()
                 if capturer is not None:
@@ -370,7 +595,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
         cfg = load_config(config_path)
         win = tk.Toplevel(root)
         win.title("Freefall Settings — BYOK, Proxy & Faster-Whisper")
-        win.geometry("540x520")
+        win.geometry("540x560")
         frm = ttk.Frame(win, padding=12)
         frm.pack(fill="both", expand=True)
 
@@ -389,6 +614,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
             "whisper_model": tk.StringVar(value=cfg.whisper_model),
             "stt_language": tk.StringVar(value=cfg.stt_language),
             "confirmations": tk.BooleanVar(value=cfg.confirmations),
+            "highlight_active_screen": tk.BooleanVar(value=cfg.highlight_active_screen),
         }
 
         rows = [
@@ -421,6 +647,12 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
         ttk.Checkbutton(frm, text="Ask confirmation before risky actions", variable=entries["confirmations"]).grid(
             row=r, column=1, sticky="w", padx=(8, 0), pady=4
         )
+        r += 1
+        ttk.Checkbutton(
+            frm,
+            text="Highlight active screen border while running",
+            variable=entries["highlight_active_screen"],
+        ).grid(row=r, column=1, sticky="w", padx=(8, 0), pady=4)
         frm.columnconfigure(1, weight=1)
 
         def save_settings() -> None:
@@ -440,8 +672,9 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 "whisper_model": entries["whisper_model"].get().strip() or "auto",
                 "stt_language": entries["stt_language"].get().strip(),
                 "confirmations": bool(entries["confirmations"].get()),
+                "highlight_active_screen": bool(entries["highlight_active_screen"].get()),
             }
-            path = save_global_config(updates)
+            path = save_config_file(resolve_save_config_path(config_path), updates)
             log_line(f"Saved settings to {path}")
             win.destroy()
 
@@ -480,6 +713,8 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
 
     def on_close() -> None:
         stop_flag.set()
+        stop_preview_highlight()
+        stop_active_highlight()
         if active_ks["ks"] is not None:
             active_ks["ks"].trigger("GUI closed")
         overlay.close()
