@@ -15,7 +15,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import Callable, TextIO, Protocol
+from typing import Awaitable, Callable, TextIO, Protocol
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -109,7 +109,7 @@ def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
     v, a = cmd.verb, cmd.args
-    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open", "type"):
+    if v in ("el_focus", "el_type", "el_press", "el_double", "click", "double", "drag", "open", "type"):
         return True
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held
@@ -143,7 +143,7 @@ def keeps_app(
         return "x" not in a or isinstance(hit, dict)
     if v in ("wait", "say", "note", "point", "inspect", "type"):
         return True
-    if v in ("click", "double", "el_focus", "el_type", "el_press"):
+    if v in ("click", "double", "el_focus", "el_type", "el_press", "el_double"):
         el = a.get("element") if v.startswith("el_") else hit
         return clicks_keep_app and isinstance(el, dict) and el.get("role") in TEXT_ROLES
     if v == "press":
@@ -387,6 +387,7 @@ class Brain:
         user_idle: Callable[[], float] | None = None,
         pointer=None,
         elements=None,
+        refresh_elements: Callable[[Frame], Awaitable[Any]] | None = None,
         app_notes=None,
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
@@ -424,6 +425,7 @@ class Brain:
         # Accessibility element tables from the client (elements.ElementStore);
         # None = no tables here, coordinates only.
         self.elements = elements
+        self.refresh_elements = refresh_elements
         self.table = None  # the table shown to the model this turn
         # Where the pointer and keyboard focus will be once the lines assessed
         # so far have run (safety gate targets, `_plan`), and where the
@@ -944,10 +946,10 @@ class Brain:
                 self._focus = a.get("element")
             elif v == "type":
                 pass  # typing stays in the focused element
-            elif v in ("el_press", "click", "double") or focus_key:
+            elif v in ("el_press", "el_double", "click", "double") or focus_key:
                 # A text field keeps focus once clicked; a button may open a
                 # dialog whose default button takes it.
-                el = a.get("element") if v == "el_press" else (targets[0] if targets else None)
+                el = a.get("element") if v in ("el_press", "el_double") else (targets[0] if targets else None)
                 self._focus = el if el and el.get("role") in TEXT_ROLES else None
             else:
                 self._focus = None
@@ -1708,9 +1710,15 @@ class Brain:
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
-        # The element table read for this frame (the client sends it just
-        # after the frame); none when the client sends no tables or its newest
-        # one is for another frame size.
+        # Refresh element/OCR table on demand for this turn's frame if configured,
+        # otherwise use the latest pushed table from self.elements.
+        if self.refresh_elements is not None:
+            try:
+                refreshed = await self.refresh_elements(frame)
+                if refreshed is not None and self.elements is not None:
+                    self.elements.put(refreshed)
+            except Exception as exc:
+                self._log("elements_refresh_error", error=str(exc)[:200])
         self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
@@ -2145,7 +2153,7 @@ class Brain:
                         "In web browsers or background mode, Return may not submit the form: "
                         "try clicking the Search or Submit button or focusing the field first."
                     )
-                elif cmd.verb in ("click", "double", "el_press"):
+                elif cmd.verb in ("click", "double", "el_press", "el_double"):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "

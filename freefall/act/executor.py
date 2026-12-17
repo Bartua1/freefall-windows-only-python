@@ -66,6 +66,8 @@ class Executor:
         cy = int(el["y"] + el["h"] // 2)
         if cmd.verb in ("el_press", "el_focus"):
             return [Command("click", {"x": cx, "y": cy, "button": "left", "count": 1}, f"click {cx} {cy}")]
+        if cmd.verb == "el_double":
+            return [Command("double", {"x": cx, "y": cy}, f"double {cx} {cy}")]
         if cmd.verb == "el_type":
             return [
                 Command("click", {"x": cx, "y": cy, "button": "left", "count": 1}, f"click {cx} {cy}"),

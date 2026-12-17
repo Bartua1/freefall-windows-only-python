@@ -14,8 +14,8 @@ One command per line; a line is executed as soon as its newline arrives.
     copy X Y W H        (copy that part of the screenshot to the clipboard as
                          an image; the brain crops the frame, the client only
                          puts the picture on the clipboard)
-    press #N | click #N  type #N "text"  focus #N   (act on element N of the
-                                                     accessibility table)
+    press #N | click #N  double #N  type #N "text"  focus #N   (act on element N of the
+                                                     UI / OCR table)
     point X Y ["label"] | point #N ["label"]        (Guide: show, never act)
     circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear
     box, ellipse, line, stroke, step, label, card, text, pen, marker, erase,
@@ -84,7 +84,7 @@ VERB_ALIASES = {
 # Commands that change the outside world (used by safety and timing).
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
-ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
+ELEMENT_VERBS = {"el_press", "el_double", "el_type", "el_focus"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
@@ -298,7 +298,7 @@ def _label(tail: str) -> str | None:
 
 
 def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
-    """`press #N`, `click #N`, `type #N "text"`, `focus #N`, `point #N "label"`."""
+    """`press #N`, `click #N`, `double #N`, `type #N "text"`, `focus #N`, `point #N "label"`."""
 
     def bad(reason: str) -> Rejected:
         return Rejected(raw=raw, reason=reason, index=index)
@@ -320,6 +320,10 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         if verb_raw in {"rightclick", "right_click"} or tail:
             return bad("press #N takes no options; use coordinates for right or multiple clicks")
         kind = "el_press"
+    elif verb == "double":
+        if tail:
+            return bad("double #N takes no options")
+        kind = "el_double"
     elif verb == "focus":
         if tail:
             return bad("focus #N takes no options")
@@ -347,7 +351,8 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         args["label"] = label or element_name(el)[:MAX_LABEL_CHARS]
         line = f"point #{n}" + (f" {quote(label)}" if label else "")
     elif text is None:
-        line = f"{'focus' if kind == 'el_focus' else 'press'} #{n}"
+        prefix = "double" if kind == "el_double" else ("focus" if kind == "el_focus" else "press")
+        line = f"{prefix} #{n}"
     else:
         args["text"] = text
         line = f"type #{n} {quote(text)}"
@@ -395,7 +400,7 @@ def parse_line(
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
         verb, rest = sub_verb, sub.group(2).strip()
 
-    if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
+    if verb == "focus" or (verb in {"press", "click", "double", "type", "point"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
 
     if verb == "point" and re.match(_NUM, rest):
@@ -708,11 +713,13 @@ def coordinate_space(provider, override: str | None = None) -> str:
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
     model = model.lower()
-    # Qwen3-VL, Qwen3.5 and Holo3 (H Company's Qwen3.5 fine-tune, e.g.
-    # holo-3.1) point on a 0-1000 grid. Qwen2.5-VL uses pixels.
+    # Qwen3-VL, Qwen3.5, Holo3, DeepSeek, Gemini, and Gemma 4 point on a 0-1000 grid.
+    # Qwen2.5-VL uses pixels.
     name = model.rsplit("/", 1)[-1]
     if re.match(r"(?:qwen3-vl|qwen3\.5|holo-?3(?:\.\d+)?)(?:$|[:-])", name):
         return NORM1000
     if name.startswith("deepseek"):
+        return NORM1000
+    if re.search(r"(?:^|[^a-z0-9])gemma-?4(?:$|[^a-z0-9])", model):
         return NORM1000
     return NORM1000 if "gemini" in model else PIXELS

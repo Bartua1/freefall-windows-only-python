@@ -16,7 +16,6 @@ from .act.backend import make_input_backend
 from .act.executor import Executor
 from .act.focus import find_windows_for_app, make_front_app
 from .act.interrupt import UserInputMonitor
-from .act.uia_win import inspect_window_controls
 from .app_notes import AppNotes
 from .audio.faster_whisper_stt import discover_local_models, resolve_model_path
 from .audio.sources import mic_chunks, read_wav, wav_chunks
@@ -38,6 +37,7 @@ from .capture.highlight_win import (
     start_display_highlight,
     start_rect_highlight,
 )
+from .capture.ocr_win import build_turn_element_table, winrt_ocr_available
 from .capture.ring import FrameRing
 from .clock import ActionTiming, SessionClock
 from .config import (
@@ -87,6 +87,8 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ov["display_uid"] = ""
     if getattr(args, "no_highlight", False):
         ov["highlight_active_screen"] = False
+    if getattr(args, "no_ocr", False):
+        ov["ocr_grounding"] = False
     if getattr(args, "insecure", False):
         ov["verify_ssl"] = False
     if getattr(args, "record", False):
@@ -181,7 +183,10 @@ async def _run_once(
         display = pick_display(cfg.display, cfg.display_uid)
         cap_backend = make_backend(target_app=target_app, fake=False)
 
-    elements_store = ElementStore() if target_app and sys.platform == "win32" and not fake else None
+    use_elements = (sys.platform == "win32" and not fake) and (
+        bool(target_app) or (cfg.ocr_grounding and winrt_ocr_available())
+    )
+    elements_store = ElementStore() if use_elements else None
     active_highlight: ScreenHighlightHandle | None = None
     if cfg.highlight_active_screen:
         mode_tag = "LIVE" if live else ("GUIDE" if guide else "DRY-RUN")
@@ -214,14 +219,6 @@ async def _run_once(
                 exclude_from_capture=True,
             )
 
-    def _on_frame(frame) -> None:
-        if elements_store is not None and target_app:
-            wins = find_windows_for_app(target_app)
-            if wins:
-                tbl = inspect_window_controls(wins[0]["hwnd"], frame)
-                if tbl is not None:
-                    elements_store.put(tbl)
-
     capturer = Capturer(
         cap_backend,
         display,
@@ -230,7 +227,6 @@ async def _run_once(
         fps=cfg.fps,
         max_edge=cfg.max_edge,
         jpeg_quality=cfg.jpeg_quality,
-        on_frame=_on_frame,
     )
     capturer.start()
     monitor = None
@@ -324,6 +320,19 @@ async def _run_once(
             app_client=True,
         )
         app_notes = AppNotes.in_data_dir(cfg.resolved_data_dir()) if cfg.app_notes else None
+
+        async def refresh_turn_elements(frame):
+            return await build_turn_element_table(
+                frame,
+                cap_backend=cap_backend,
+                display=display,
+                target_app=target_app,
+                ocr_enabled=cfg.ocr_grounding,
+                language=cfg.stt_language,
+                max_elements=cfg.ocr_max_elements,
+                on_log=print,
+            )
+
         brain = Brain(
             provider=provider,
             decider=decider,
@@ -336,6 +345,7 @@ async def _run_once(
             killswitch=killswitch,
             config=bcfg,
             elements=elements_store,
+            refresh_elements=refresh_turn_elements if use_elements else None,
             app_notes=app_notes,
             front_app=front_app,
             user_idle=monitor.idle_for if monitor is not None else None,
@@ -635,6 +645,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
         ok, msg = probe_default_mic()
         print(f"  [{'ok' if ok else 'warn'}] mic: {msg}")
+        if winrt_ocr_available():
+            print("  [ok]   windows ocr: winrt ready")
+        else:
+            print("  [info] windows ocr: winrt not installed (optional)")
     else:
         print("  [info] non-Windows OS: GDI capture, SendInput, and WinMM mic activate on Windows")
 
@@ -878,6 +892,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--target-app", help="Private mode: capture only this app's visible windows")
     r.add_argument("--display", type=int, help="1-based Windows display index (0 = cursor display)")
     r.add_argument("--no-highlight", action="store_true", help="Disable active screen border highlight during run")
+    r.add_argument("--no-ocr", action="store_true", help="Disable local Windows WinRT OCR #N grounding during run")
     r.add_argument("--fake", action="store_true", help="Use offline synthetic screen & fake:demo defaults")
     r.add_argument("--decider", help="Decider: local (default), structured, or fake")
     r.add_argument("--stt", help="STT backend: faster-whisper (default), off, or fake:<text>")

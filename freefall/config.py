@@ -131,6 +131,8 @@ class Config:
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # auto | pixels | norm1000
+    ocr_grounding: bool = True  # use local Windows WinRT OCR for #N click grounding when available
+    ocr_max_elements: int = 120  # max OCR/UI elements per turn (1..150)
 
     # Safety
     risk_threshold: float = 0.6
@@ -566,6 +568,12 @@ def load_config(
     if early not in ("auto", "on", "off"):
         raise ConfigError(f"stt_early must be auto, on, or off, got {cfg.stt_early!r}")
     cfg.stt_early = early
+    space = str(cfg.coordinate_space or "auto").strip().lower()
+    if space not in ("auto", "pixels", "norm1000"):
+        raise ConfigError(f"coordinate_space must be auto, pixels, or norm1000, got {cfg.coordinate_space!r}")
+    cfg.coordinate_space = space
+    if cfg.ocr_max_elements < 1 or cfg.ocr_max_elements > 150:
+        raise ConfigError(f"ocr_max_elements must be between 1 and 150, got {cfg.ocr_max_elements}")
 
     cfg.register_secrets()
     return cfg

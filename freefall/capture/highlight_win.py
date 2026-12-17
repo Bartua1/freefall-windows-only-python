@@ -644,7 +644,7 @@ def resolve_command_target(cmd: Any, frame: Any) -> dict[str, Any] | None:
             "label": raw,
         }
 
-    if verb in ("el_press", "el_type", "el_focus") and isinstance(args.get("element"), dict):
+    if verb in ("el_press", "el_double", "el_type", "el_focus") and isinstance(args.get("element"), dict):
         el = args["element"]
         try:
             ex = float(el["x"])

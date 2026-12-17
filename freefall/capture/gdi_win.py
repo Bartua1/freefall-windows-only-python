@@ -139,9 +139,12 @@ class WinGDIBackend:
 
     name = "win32_gdi"
 
+    def grab_full(self, display: DisplayGeometry) -> Image.Image:
+        """Capture the unscaled virtual-screen rectangle of `display`."""
+        return _gdi_grab_rect(int(display.x), int(display.y), int(display.width_pt), int(display.height_pt))
+
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
-        img = _gdi_grab_rect(int(display.x), int(display.y), int(display.width_pt), int(display.height_pt))
-        return downscale(img, max_edge)
+        return downscale(self.grab_full(display), max_edge)
 
 
 class WinWindowCaptureBackend:
@@ -152,7 +155,8 @@ class WinWindowCaptureBackend:
     def __init__(self, target_app: str):
         self.target_app = target_app
 
-    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+    def grab_full(self, display: DisplayGeometry) -> Image.Image:
+        """Capture only `target_app`'s visible windows at native resolution."""
         if sys.platform != "win32":
             raise CaptureError("WinWindowCaptureBackend requires Windows")
         ensure_dpi_aware()
@@ -177,7 +181,10 @@ class WinWindowCaptureBackend:
             captured_any = True
         if not captured_any:
             raise CaptureError(f"could not capture any window for {self.target_app!r}")
-        return downscale(canvas, max_edge)
+        return canvas
+
+    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+        return downscale(self.grab_full(display), max_edge)
 
 
 class FakeCaptureBackend:
@@ -190,14 +197,17 @@ class FakeCaptureBackend:
         self.height = height
         self._tick = 0
 
-    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+    def grab_full(self, display: DisplayGeometry) -> Image.Image:
         self._tick += 1
         img = Image.new("RGB", (self.width, self.height), (24, 28, 36))
         draw = ImageDraw.Draw(img)
         draw.rectangle((40, 40, self.width - 40, self.height - 40), outline=(80, 120, 180), width=2)
         draw.rectangle((80, 90, 520, 140), fill=(42, 48, 60), outline=(110, 160, 220))
         draw.text((96, 108), f"Freefall Offline Screen #{self._tick}", fill=(230, 235, 245))
-        return downscale(img, max_edge)
+        return img
+
+    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+        return downscale(self.grab_full(display), max_edge)
 
 
 def make_backend(*, target_app: str | None = None, fake: bool = False) -> Any:

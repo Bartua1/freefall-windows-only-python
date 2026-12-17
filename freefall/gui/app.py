@@ -42,6 +42,7 @@ from ..capture.highlight_win import (
     start_display_highlight,
     start_rect_highlight,
 )
+from ..capture.ocr_win import build_turn_element_table, winrt_ocr_available
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..config import (
@@ -52,6 +53,7 @@ from ..config import (
     save_selected_display,
 )
 from ..decide import get_decider
+from ..elements import ElementStore
 from ..providers import get_provider
 from ..recorder import SessionRecorder
 from ..safety.gate import SafetyGate
@@ -534,6 +536,23 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                     app_client=True,
                 )
                 app_notes = AppNotes.in_data_dir(cfg.resolved_data_dir()) if cfg.app_notes else None
+                use_elements = (sys.platform == "win32" and not fake) and (
+                    bool(target_app) or (cfg.ocr_grounding and winrt_ocr_available())
+                )
+                elements_store = ElementStore() if use_elements else None
+
+                async def refresh_turn_elements(frame):
+                    return await build_turn_element_table(
+                        frame,
+                        cap_backend=cap_backend,
+                        display=display,
+                        target_app=target_app,
+                        ocr_enabled=cfg.ocr_grounding,
+                        language=cfg.stt_language,
+                        max_elements=cfg.ocr_max_elements,
+                        on_log=log_line,
+                    )
+
                 brain = Brain(
                     provider=provider,
                     decider=decider,
@@ -546,6 +565,8 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                     killswitch=ks,
                     config=bcfg,
                     printer=log_line,
+                    elements=elements_store,
+                    refresh_elements=refresh_turn_elements if use_elements else None,
                     app_notes=app_notes,
                     front_app=make_front_app(),
                 )
@@ -642,7 +663,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
         cfg = load_config(config_path)
         win = tk.Toplevel(root)
         win.title("Freefall Settings — BYOK, Proxy & Faster-Whisper")
-        win.geometry("540x560")
+        win.geometry("560x660")
         frm = ttk.Frame(win, padding=12)
         frm.pack(fill="both", expand=True)
 
@@ -652,6 +673,8 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
             "model": tk.StringVar(value=cfg.model),
             "api_key_env": tk.StringVar(value=cfg.api_key_env),
             "api_key": tk.StringVar(value=cfg.api_key),
+            "coordinate_space": tk.StringVar(value=cfg.coordinate_space or "auto"),
+            "max_edge": tk.StringVar(value=str(cfg.max_edge)),
             "proxy_http": tk.StringVar(value=str(cfg.proxy.get("http") or "")),
             "proxy_https": tk.StringVar(value=str(cfg.proxy.get("https") or "")),
             "no_proxy": tk.StringVar(value=str(cfg.proxy.get("no_proxy") or "127.0.0.1,localhost,::1")),
@@ -662,6 +685,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
             "stt_language": tk.StringVar(value=cfg.stt_language),
             "confirmations": tk.BooleanVar(value=cfg.confirmations),
             "highlight_active_screen": tk.BooleanVar(value=cfg.highlight_active_screen),
+            "ocr_grounding": tk.BooleanVar(value=cfg.ocr_grounding),
         }
 
         rows = [
@@ -669,6 +693,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
             ("Model ID:", "model", False),
             ("API Key Env Var:", "api_key_env", False),
             ("API Key (optional inline):", "api_key", True),
+            ("Max Screenshot Edge (px):", "max_edge", False),
             ("HTTP Proxy URL:", "proxy_http", False),
             ("HTTPS Proxy URL:", "proxy_https", False),
             ("No Proxy Hosts:", "no_proxy", False),
@@ -682,6 +707,17 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
             ent.grid(row=r_idx, column=1, sticky="ew", padx=(8, 0), pady=3)
 
         r = len(rows)
+        ttk.Label(frm, text="Coordinate Space:").grid(row=r, column=0, sticky="w", pady=3)
+        cbox = ttk.Combobox(
+            frm,
+            textvariable=entries["coordinate_space"],
+            values=("auto", "norm1000", "pixels"),
+            width=37,
+            state="readonly",
+        )
+        cbox.grid(row=r, column=1, sticky="ew", padx=(8, 0), pady=3)
+
+        r += 1
         ttk.Label(frm, text="Faster-Whisper Model:").grid(row=r, column=0, sticky="w", pady=3)
         wbox = ttk.Combobox(frm, textvariable=entries["whisper_model"], values=["auto", *models_found], width=37)
         wbox.grid(row=r, column=1, sticky="ew", padx=(8, 0), pady=3)
@@ -700,14 +736,27 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
             text="Highlight active screen border while running",
             variable=entries["highlight_active_screen"],
         ).grid(row=r, column=1, sticky="w", padx=(8, 0), pady=4)
+        r += 1
+        ttk.Checkbutton(
+            frm,
+            text="Use local Windows OCR (#N click grounding)",
+            variable=entries["ocr_grounding"],
+        ).grid(row=r, column=1, sticky="w", padx=(8, 0), pady=4)
         frm.columnconfigure(1, weight=1)
 
         def save_settings() -> None:
+            try:
+                raw_edge = int(entries["max_edge"].get().strip())
+                max_edge_val = max(640, min(3840, raw_edge))
+            except (TypeError, ValueError):
+                max_edge_val = cfg.max_edge
             updates = {
                 "base_url": entries["base_url"].get().strip(),
                 "model": entries["model"].get().strip(),
                 "api_key_env": entries["api_key_env"].get().strip() or "FREEFALL_API_KEY",
                 "api_key": entries["api_key"].get().strip(),
+                "coordinate_space": entries["coordinate_space"].get().strip() or "auto",
+                "max_edge": max_edge_val,
                 "proxy": {
                     "http": entries["proxy_http"].get().strip() or None,
                     "https": entries["proxy_https"].get().strip() or None,
@@ -720,6 +769,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 "stt_language": entries["stt_language"].get().strip(),
                 "confirmations": bool(entries["confirmations"].get()),
                 "highlight_active_screen": bool(entries["highlight_active_screen"].get()),
+                "ocr_grounding": bool(entries["ocr_grounding"].get()),
             }
             path = save_config_file(resolve_save_config_path(config_path), updates)
             log_line(f"Saved settings to {path}")

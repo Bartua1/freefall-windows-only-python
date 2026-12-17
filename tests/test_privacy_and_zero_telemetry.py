@@ -23,7 +23,7 @@ PACKAGE_ROOT = pathlib.Path(__file__).resolve().parent.parent / "freefall"
 class TestDependencyAndUrlAudit(unittest.TestCase):
     def test_only_minimal_third_party_imports_used(self) -> None:
         stdlib = sys.stdlib_module_names
-        allowed_external = {"PIL", "faster_whisper", "numpy"}
+        allowed_external = {"PIL", "faster_whisper", "numpy", "winrt"}
         found_external: dict[str, set[str]] = {}
         for path in sorted(PACKAGE_ROOT.rglob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -43,6 +43,9 @@ class TestDependencyAndUrlAudit(unittest.TestCase):
         # numpy may only appear optionally inside faster_whisper_stt.py
         if "numpy" in found_external:
             self.assertEqual(found_external["numpy"], {"audio/faster_whisper_stt.py"})
+        # winrt may only appear optionally inside capture/ocr_win.py
+        if "winrt" in found_external:
+            self.assertEqual(found_external["winrt"], {"capture/ocr_win.py"})
 
     def test_no_hardcoded_cloud_ai_or_telemetry_urls(self) -> None:
         forbidden_hosts = (
