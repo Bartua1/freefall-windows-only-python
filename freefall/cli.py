@@ -32,6 +32,8 @@ from .capture.highlight_win import (
     LIVE_COLOR,
     PREVIEW_COLOR,
     ScreenHighlightHandle,
+    confirm_with_target_highlight,
+    resolve_command_target,
     start_display_highlight,
     start_rect_highlight,
 )
@@ -240,6 +242,14 @@ async def _run_once(
             return 2
 
         decider = get_decider(cfg.decider, cfg)
+
+        async def cli_confirm(cmd, verdict) -> bool:
+            latest = ring.newest()
+            target = resolve_command_target(cmd, latest)
+            if target is not None:
+                print(f"[confirm-target] highlighting ({target['x']}, {target['y']}) on screen for {cmd.raw}")
+            return await confirm_with_target_highlight(cmd, verdict, latest, terminal_confirm)
+
         gate = SafetyGate(
             decider,
             threshold=cfg.risk_threshold,
@@ -247,7 +257,7 @@ async def _run_once(
             mode=cfg.risk_check,
             live=live,
             confirmations=cfg.confirmations,
-            confirm=terminal_confirm if live else None,
+            confirm=cli_confirm if live else None,
             platform="windows",
             fast_path=cfg.risk_fast_path,
         )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import pathlib
 import subprocess
@@ -9,17 +10,23 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from freefall.capture.displays_win import _parse_edid_info, fake_displays, resolve_display
 from freefall.capture.highlight_win import (
+    CONFIRM_TARGET_COLOR,
     PREVIEW_COLOR,
     ScreenHighlightHandle,
+    confirm_with_target_highlight,
     highlight_display_once,
+    resolve_command_target,
     rgb_to_colorref,
+    start_click_target_highlight,
     start_display_highlight,
 )
+from freefall.commands import Command
 from freefall.config import load_config, resolve_save_config_path, save_selected_display
-from freefall.types import DisplayGeometry
+from freefall.types import DisplayGeometry, Frame
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -184,6 +191,115 @@ class TestScreenHighlightLifecycle(unittest.TestCase):
         self.assertTrue(timed.active)
         time.sleep(0.18)
         self.assertFalse(timed.active)
+
+
+class TestConfirmClickTargetHighlight(unittest.TestCase):
+    def _make_frame(self) -> Frame:
+        disp = DisplayGeometry(2, -1920.0, 0.0, 1920.0, 1080.0, 1.0, False)
+        return Frame(jpeg=b"x", width=1280, height=720, t=0.0, display=disp)
+
+    def test_resolve_command_target_for_coordinates_elements_and_non_coords(self) -> None:
+        frame = self._make_frame()
+
+        click_cmd = Command("click", {"x": 640, "y": 360, "button": "left", "count": 1}, "click 640 360")
+        t_click = resolve_command_target(click_cmd, frame)
+        self.assertIsNotNone(t_click)
+        assert t_click is not None
+        self.assertLessEqual(abs(t_click["x"] - (-960)), 1)
+        self.assertLessEqual(abs(t_click["y"] - 540), 1)
+        self.assertEqual(t_click["kind"], "point")
+
+        dbl_cmd = Command("double", {"x": 640, "y": 360}, "double 640 360")
+        t_dbl = resolve_command_target(dbl_cmd, frame)
+        self.assertIsNotNone(t_dbl)
+        assert t_dbl is not None
+        self.assertLessEqual(abs(t_dbl["x"] - (-960)), 1)
+
+        drag_cmd = Command("drag", {"x1": 100, "y1": 200, "x2": 300, "y2": 400}, "drag 100 200 300 400")
+        t_drag = resolve_command_target(drag_cmd, frame)
+        self.assertIsNotNone(t_drag)
+        assert t_drag is not None
+        self.assertEqual(t_drag["kind"], "drag")
+        self.assertIn("x2", t_drag)
+        self.assertIn("y2", t_drag)
+
+        el_cmd = Command("el_press", {"el": 3, "element": {"x": 600, "y": 320, "w": 80, "h": 40}}, "press #3")
+        t_el = resolve_command_target(el_cmd, frame)
+        self.assertIsNotNone(t_el)
+        assert t_el is not None
+        self.assertEqual(t_el["kind"], "element")
+        self.assertIn("box", t_el)
+        self.assertGreater(t_el["box"][2], 80)
+
+        press_cmd = Command("press", {"keys": ["control", "w"]}, "press ctrl+w")
+        self.assertIsNone(resolve_command_target(press_cmd, frame))
+        self.assertIsNone(resolve_command_target(click_cmd, None))
+
+    def test_start_click_target_highlight_lifecycle_and_timer(self) -> None:
+        logs: list[str] = []
+        with start_click_target_highlight(
+            500, 300, label="CONFIRM • click 500 300", color_rgb=CONFIRM_TARGET_COLOR, on_log=logs.append
+        ) as handle:
+            self.assertTrue(handle.active)
+            self.assertEqual(len(logs), 1)
+            self.assertIn("500, 300", logs[0])
+        self.assertFalse(handle.active)
+
+        timed = start_click_target_highlight(100, 200, duration_s=0.06)
+        self.assertTrue(timed.active)
+        time.sleep(0.18)
+        self.assertFalse(timed.active)
+
+    def test_confirm_with_target_highlight_active_only_during_prompt(self) -> None:
+        frame = self._make_frame()
+        click_cmd = Command("click", {"x": 640, "y": 360, "button": "left", "count": 1}, "click 640 360")
+        created: list[ScreenHighlightHandle] = []
+
+        orig = start_click_target_highlight
+
+        def spy(*args, **kwargs):
+            h = orig(*args, **kwargs)
+            created.append(h)
+            return h
+
+        async def _run_cases() -> None:
+            with patch("freefall.capture.highlight_win.start_click_target_highlight", side_effect=spy):
+                async def yes_confirm(_c, _v) -> bool:
+                    self.assertEqual(len(created), 1)
+                    self.assertTrue(created[0].active)
+                    return True
+
+                ok = await confirm_with_target_highlight(click_cmd, object(), frame, yes_confirm)
+                self.assertTrue(ok)
+                self.assertFalse(created[0].active)
+
+                async def no_confirm(_c, _v) -> bool:
+                    self.assertEqual(len(created), 2)
+                    self.assertTrue(created[1].active)
+                    return False
+
+                ok2 = await confirm_with_target_highlight(click_cmd, object(), frame, no_confirm)
+                self.assertFalse(ok2)
+                self.assertFalse(created[1].active)
+
+                async def boom_confirm(_c, _v) -> bool:
+                    self.assertEqual(len(created), 3)
+                    self.assertTrue(created[2].active)
+                    raise RuntimeError("prompt timeout")
+
+                with self.assertRaises(RuntimeError):
+                    await confirm_with_target_highlight(click_cmd, object(), frame, boom_confirm)
+                self.assertFalse(created[2].active)
+
+                async def plain_yes(_c, _v) -> bool:
+                    return True
+
+                press_cmd = Command("press", {"keys": ["control", "w"]}, "press ctrl+w")
+                ok3 = await confirm_with_target_highlight(press_cmd, object(), frame, plain_yes)
+                self.assertTrue(ok3)
+                self.assertEqual(len(created), 3)  # no new highlight for non-coordinate cmd
+
+        asyncio.run(_run_cases())
 
 
 class TestDisplaysCLI(unittest.TestCase):

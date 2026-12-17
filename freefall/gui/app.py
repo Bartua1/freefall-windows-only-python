@@ -29,12 +29,15 @@ from ..capture.capturer import Capturer
 from ..capture.displays_win import fake_displays, list_displays, pick_display, resolve_display
 from ..capture.gdi_win import make_backend
 from ..capture.highlight_win import (
+    CONFIRM_TARGET_COLOR,
     DRY_RUN_COLOR,
     GUIDE_COLOR,
     LIVE_COLOR,
     PREVIEW_COLOR,
     ScreenHighlightHandle,
     highlight_display_once,
+    resolve_command_target,
+    start_click_target_highlight,
     start_display_highlight,
     start_rect_highlight,
 )
@@ -140,6 +143,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
     ptt_state: dict[str, Any] = {"active": False, "stop": None, "frames": []}
     preview_hl: dict[str, ScreenHighlightHandle | None] = {"h": None}
     active_hl: dict[str, ScreenHighlightHandle | None] = {"h": None}
+    confirm_hl: dict[str, ScreenHighlightHandle | None] = {"h": None}
     display_choices: list[tuple[str, DisplayGeometry | None]] = []
 
     def stop_preview_highlight() -> None:
@@ -151,6 +155,12 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
     def stop_active_highlight() -> None:
         h = active_hl["h"]
         active_hl["h"] = None
+        if h is not None:
+            h.stop()
+
+    def stop_confirm_highlight() -> None:
+        h = confirm_hl["h"]
+        confirm_hl["h"] = None
         if h is not None:
             h.stop()
 
@@ -452,9 +462,24 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 decider = get_decider(cfg.decider, cfg)
 
                 async def gui_confirm(cmd, verdict) -> bool:
+                    target = resolve_command_target(cmd, ring.newest())
+                    stop_confirm_highlight()
+                    if target is not None:
+                        confirm_hl["h"] = start_click_target_highlight(
+                            target["x"],
+                            target["y"],
+                            label=f"CONFIRM • {cmd.raw}",
+                            box=target.get("box"),
+                            color_rgb=CONFIRM_TARGET_COLOR,
+                            exclude_from_capture=True,
+                            on_log=log_line,
+                        )
                     ans_q: queue.Queue[bool] = queue.Queue()
-                    ui_queue.put(("confirm", (cmd, verdict, ans_q)))
-                    return await asyncio.to_thread(ans_q.get)
+                    ui_queue.put(("confirm", (cmd, verdict, target, ans_q)))
+                    try:
+                        return await asyncio.to_thread(ans_q.get)
+                    finally:
+                        stop_confirm_highlight()
 
                 gate = SafetyGate(
                     decider,
@@ -508,6 +533,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
             except Exception as exc:
                 log_line(f"Error: {exc}")
             finally:
+                stop_confirm_highlight()
                 stop_active_highlight()
                 if monitor is not None:
                     monitor.stop()
@@ -702,10 +728,15 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 ask_var.set(str(payload))
                 run_task_text(str(payload))
             elif kind == "confirm":
-                cmd, verdict, ans_q = payload
+                cmd, verdict, target, ans_q = payload
+                target_line = (
+                    f"\nTarget on screen: ({target['x']}, {target['y']}) — highlighted on screen"
+                    if target is not None
+                    else ""
+                )
                 ok = messagebox.askyesno(
                     "Confirm Action",
-                    f"Command: {cmd.raw}\nReason: {verdict.reason}\n\nAllow Freefall to execute this?",
+                    f"Command: {cmd.raw}{target_line}\nReason: {verdict.reason}\n\nAllow Freefall to execute this?",
                 )
                 ans_q.put(bool(ok))
         if not stop_flag.is_set():
@@ -713,6 +744,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
 
     def on_close() -> None:
         stop_flag.set()
+        stop_confirm_highlight()
         stop_preview_highlight()
         stop_active_highlight()
         if active_ks["ks"] is not None:
