@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import io
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -26,6 +27,51 @@ KNOWN_FOLDERS = {
     "videos": "Videos",
     "music": "Music",
 }
+
+_BARE_DOMAIN = re.compile(
+    r"^(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:/[^\s]*)?$",
+    re.I,
+)
+_FILE_EXTS = frozenset(
+    {
+        ".exe",
+        ".lnk",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".py",
+        ".txt",
+        ".md",
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".xls",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+        ".csv",
+        ".json",
+        ".xml",
+        ".zip",
+        ".7z",
+        ".msi",
+        ".png",
+        ".jpg",
+        ".jpeg",
+    }
+)
+
+
+def _normalize_bare_url(name: str) -> str | None:
+    """Convert bare web domains (e.g. 'gmail.com') to 'https://...' unless they look like local files."""
+    if not _BARE_DOMAIN.match(name):
+        return None
+    suffix = Path(name.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+    if suffix in _FILE_EXTS:
+        return None
+    if Path(name).expanduser().exists():
+        return None
+    return f"https://{name}"
 
 
 def _find_start_menu_shortcut(name: str) -> Path | None:
@@ -93,6 +139,17 @@ def open_target(target: str, *, allow_links: bool = True) -> str:
         if folder.is_dir():
             os.startfile(str(folder))  # noqa: S606
             return str(folder)
+
+    # 1b. Bare web domain without scheme (e.g. "gmail.com")
+    bare_url = _normalize_bare_url(name)
+    if bare_url is not None:
+        if not allow_links:
+            raise PermissionError("opening links is disabled by configuration")
+        err = link_error(bare_url)
+        if err:
+            raise ValueError(err)
+        os.startfile(bare_url)  # noqa: S606 - validated https:// URL
+        return bare_url
 
     # 2. Explicit local path
     p = Path(name).expanduser()

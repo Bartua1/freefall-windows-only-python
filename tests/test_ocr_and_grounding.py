@@ -8,22 +8,27 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
 from freefall.act.backend import DryRunBackend
 from freefall.act.executor import Executor
+from freefall.act.interrupt import ESC_KEYCODE, UserInputMonitor
+from freefall.act.open_win import _normalize_bare_url
 from freefall.brain import Brain, BrainConfig
+import freefall.capture.confirm_win as confirm_win
 from freefall.capture.gdi_win import FakeCaptureBackend
-from freefall.capture.highlight_win import resolve_command_target
+from freefall.capture.highlight_win import ScreenHighlightHandle, resolve_command_target
 from freefall.capture.ocr_win import ocr_items_to_element_table, split_ocr_words
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
-from freefall.commands import LineParser, model_space, parse_line
+from freefall.commands import Command, LineParser, model_space, parse_line
 from freefall.config import ConfigError, load_config
 from freefall.elements import ElementStore, ElementTable
 from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import CHECK_VERBS, SafetyGate
+from freefall.safety.gate import CHECK_VERBS, SafetyGate, Verdict
+from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
 
@@ -229,6 +234,117 @@ class TestBrainWithOcrRefreshAndConfig(unittest.TestCase):
             p.write_text(json.dumps({"coordinate_space": "bogus"}), encoding="utf-8")
             with self.assertRaises(ConfigError):
                 load_config(p)
+
+
+class TestNonActivatingConfirmMonitorAndBareUrl(unittest.TestCase):
+    def test_user_input_monitor_pause_resume_and_escape_killswitch(self) -> None:
+        ks = KillSwitch(window_s=1.0)
+        mon = UserInputMonitor(ks)
+        mon.pause()
+        # Mouse & key events during pause must not bump user_events
+        mon.handle("mouse_move", None, tagged=False, now=10.0)
+        mon.handle("mouse_down", None, tagged=False, now=10.1)
+        mon.handle("key_down", 0x41, tagged=False, now=10.2)
+        self.assertEqual(mon.user_events, 0)
+
+        # Simulated resume + 0.25s grace period suppresses events right at grace boundary
+        mon._paused = False
+        mon._resume_at = 20.25
+        mon.handle("mouse_down", None, tagged=False, now=20.10)
+        self.assertEqual(mon.user_events, 0)
+        # Once past grace window, user events increment normally
+        mon.handle("key_down", 0x41, tagged=False, now=20.30)
+        self.assertEqual(mon.user_events, 1)
+
+        # Double-Esc killswitch MUST still trigger even while paused
+        mon.pause()
+        mon.handle("key_down", ESC_KEYCODE, tagged=False, now=30.0)
+        mon.handle("key_down", ESC_KEYCODE, tagged=False, now=30.2)
+        self.assertTrue(ks.stopped)
+
+    def test_popup_rect_placement_dodges_target_and_buttons(self) -> None:
+        primary = DisplayGeometry(1, 0.0, 0.0, 1920.0, 1080.0, 1.0, True)
+        rx, ry, rw, rh = confirm_win.compute_confirm_popup_rect(primary, None)
+        self.assertEqual((rw, rh), (confirm_win.POPUP_W, confirm_win.POPUP_H))
+        self.assertEqual(rx, (1920 - rw) // 2)
+        self.assertEqual(ry, 44)
+
+        # Overlapping target at top-center pushes popup toward bottom of monitor
+        rx2, ry2, _, _ = confirm_win.compute_confirm_popup_rect(primary, (960, 100))
+        self.assertGreater(ry2, 500)
+
+        # Secondary negative-origin monitor stays inside its bounds
+        sec = DisplayGeometry(2, -1920.0, 0.0, 1920.0, 1080.0, 1.0, False)
+        sx, sy, sw, sh = confirm_win.compute_confirm_popup_rect(sec, None)
+        self.assertLess(sx, 0)
+        self.assertGreaterEqual(sx, -1920)
+        self.assertGreaterEqual(sy, 0)
+
+        allow_r, deny_r = confirm_win.popup_button_rects(sw, sh)
+        self.assertLess(deny_r[2], allow_r[0])  # Deny strictly left of Allow, non-overlapping
+        self.assertEqual(allow_r[1], deny_r[1])
+
+    def test_confirm_nonactivating_lifecycle_pause_highlight_and_focus_restore(self) -> None:
+        disp = DisplayGeometry(1, 0.0, 0.0, 1920.0, 1080.0, 1.0, True)
+        frame = Frame(jpeg=b"x", width=1280, height=720, t=0.0, display=disp, seq=1)
+        cmd = Command("click", {"x": 640, "y": 360, "button": "left", "count": 1}, "click 640 360")
+        verdict = Verdict("confirm", "test confirmation")
+
+        ks = KillSwitch()
+        mon = UserInputMonitor(ks)
+        events: list[str] = []
+        created_hl: list[ScreenHighlightHandle] = []
+
+        orig_pause = mon.pause
+        orig_resume = mon.resume
+
+        def track_pause():
+            events.append("pause")
+            orig_pause()
+
+        def track_resume(grace_s: float = 0.25):
+            events.append("resume")
+            orig_resume(grace_s=grace_s)
+
+        mon.pause = track_pause  # type: ignore[method-assign]
+        mon.resume = track_resume  # type: ignore[method-assign]
+
+        def spy_hl(*_args, **kwargs):
+            h = ScreenHighlightHandle((0, 0, 10, 10), stop_fn=lambda: events.append("hl_stop"))
+            created_hl.append(h)
+            events.append("hl_start")
+            return h
+
+        restore_calls: list[int | None] = []
+
+        async def _run() -> None:
+            with patch.object(confirm_win, "start_click_target_highlight", side_effect=spy_hl), patch.object(
+                confirm_win, "get_foreground_hwnd", return_value=12345
+            ), patch.object(
+                confirm_win,
+                "restore_window_focus",
+                side_effect=lambda h, **_kw: restore_calls.append(h) or True,
+            ), patch.object(confirm_win.sys, "platform", "win32"):
+                with patch.object(confirm_win, "show_nonactivating_confirm_win", return_value=True):
+                    ok = await confirm_win.confirm_nonactivating(cmd, verdict, frame, display=disp, monitor=mon)
+                    self.assertTrue(ok)
+                    self.assertEqual(restore_calls, [12345])
+                    self.assertFalse(created_hl[0].active)
+
+                with patch.object(confirm_win, "show_nonactivating_confirm_win", return_value=False):
+                    ok2 = await confirm_win.confirm_nonactivating(cmd, verdict, frame, display=disp, monitor=mon)
+                    self.assertFalse(ok2)
+                    self.assertEqual(restore_calls, [12345])  # not called on deny
+
+        asyncio.run(_run())
+        self.assertEqual(events[:4], ["hl_start", "pause", "hl_stop", "resume"])
+
+    def test_normalize_bare_url_handles_domains_and_ignores_files(self) -> None:
+        self.assertEqual(_normalize_bare_url("gmail.com"), "https://gmail.com")
+        self.assertEqual(_normalize_bare_url("docs.python.org/3/"), "https://docs.python.org/3/")
+        self.assertIsNone(_normalize_bare_url("Word"))
+        self.assertIsNone(_normalize_bare_url("report.docx"))
+        self.assertIsNone(_normalize_bare_url("notes.txt"))
 
 
 if __name__ == "__main__":

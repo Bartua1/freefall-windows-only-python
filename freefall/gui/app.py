@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import os
 import queue
 import sys
 import threading
@@ -27,6 +28,7 @@ from ..audio.stt import make_stt
 from ..audio.utterance import clean_transcript, heard_speech
 from ..brain import Brain, BrainConfig
 from ..capture.capturer import Capturer
+from ..capture.confirm_win import confirm_nonactivating
 from ..capture.displays_win import fake_displays, list_displays, pick_display, resolve_display
 from ..capture.gdi_win import make_backend
 from ..capture.highlight_win import (
@@ -412,6 +414,7 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 return
 
         stop_preview_highlight()
+        ask_entry.configure(state="disabled")
         status_var.set(f"Running ({chosen_mode})...")
         log_line(f"--- Task ({chosen_mode}): {task_text} ---")
 
@@ -484,25 +487,23 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 provider = get_provider(cfg.model or ("fake:demo" if fake else ""), cfg)
                 decider = get_decider(cfg.decider, cfg)
 
-                async def gui_confirm(cmd, verdict) -> bool:
-                    target = resolve_command_target(cmd, ring.newest())
-                    stop_confirm_highlight()
-                    if target is not None:
-                        confirm_hl["h"] = start_click_target_highlight(
-                            target["x"],
-                            target["y"],
-                            label=f"CONFIRM • {cmd.raw}",
-                            box=target.get("box"),
-                            color_rgb=CONFIRM_TARGET_COLOR,
-                            exclude_from_capture=True,
-                            on_log=log_line,
-                        )
+                async def tk_fallback_confirm(cmd, verdict, target) -> bool:
                     ans_q: queue.Queue[bool] = queue.Queue()
                     ui_queue.put(("confirm", (cmd, verdict, target, ans_q)))
-                    try:
-                        return await asyncio.to_thread(ans_q.get)
-                    finally:
-                        stop_confirm_highlight()
+                    return await asyncio.to_thread(ans_q.get)
+
+                async def gui_confirm(cmd, verdict) -> bool:
+                    stop_confirm_highlight()
+                    return await confirm_nonactivating(
+                        cmd,
+                        verdict,
+                        ring.newest(),
+                        display=display,
+                        monitor=monitor,
+                        killswitch=ks,
+                        fallback_confirm=tk_fallback_confirm,
+                        on_log=log_line,
+                    )
 
                 gate = SafetyGate(
                     decider,
@@ -536,22 +537,29 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                     app_client=True,
                 )
                 app_notes = AppNotes.in_data_dir(cfg.resolved_data_dir()) if cfg.app_notes else None
+                ocr_ready = winrt_ocr_available() if (sys.platform == "win32" and not fake) else False
+                if sys.platform == "win32" and not fake and cfg.ocr_grounding and not ocr_ready:
+                    log_line("[ocr] winrt packages not found in this Python environment (using coordinate mode).")
                 use_elements = (sys.platform == "win32" and not fake) and (
-                    bool(target_app) or (cfg.ocr_grounding and winrt_ocr_available())
+                    bool(target_app) or (cfg.ocr_grounding and ocr_ready)
                 )
                 elements_store = ElementStore() if use_elements else None
 
                 async def refresh_turn_elements(frame):
-                    return await build_turn_element_table(
-                        frame,
-                        cap_backend=cap_backend,
-                        display=display,
-                        target_app=target_app,
-                        ocr_enabled=cfg.ocr_grounding,
-                        language=cfg.stt_language,
-                        max_elements=cfg.ocr_max_elements,
-                        on_log=log_line,
-                    )
+                    try:
+                        return await build_turn_element_table(
+                            frame,
+                            cap_backend=cap_backend,
+                            display=display,
+                            target_app=target_app,
+                            ocr_enabled=cfg.ocr_grounding,
+                            language=cfg.stt_language,
+                            max_elements=cfg.ocr_max_elements,
+                            on_log=log_line,
+                        )
+                    except Exception as exc:
+                        log_line(f"[ocr] error: {exc}")
+                        return None
 
                 brain = Brain(
                     provider=provider,
@@ -793,6 +801,8 @@ def launch_gui(config_path: str | None = None, *, fake: bool = False) -> int:
                 log_box.configure(state="disabled")
             elif kind == "status":
                 status_var.set(str(payload))
+                if str(payload) == "Idle":
+                    ask_entry.configure(state="normal")
             elif kind == "ptt_reset":
                 ptt_btn.configure(text="Talk (Local Whisper)")
             elif kind == "run_voice":

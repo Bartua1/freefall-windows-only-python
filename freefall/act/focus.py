@@ -157,8 +157,27 @@ def activate_hwnd(hwnd: int) -> bool:
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, SW_RESTORE)
+
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    h = wintypes.HWND(hwnd)
+    if user32.IsIconic(h):
+        user32.ShowWindow(h, SW_RESTORE)
     fg = user32.GetForegroundWindow()
     fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
     cur_tid = kernel32.GetCurrentThreadId()
@@ -166,11 +185,52 @@ def activate_hwnd(hwnd: int) -> bool:
     if fg_tid and fg_tid != cur_tid:
         attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
     try:
-        user32.BringWindowToTop(hwnd)
-        ok = bool(user32.SetForegroundWindow(hwnd))
+        user32.BringWindowToTop(h)
+        ok = bool(user32.SetForegroundWindow(h))
     finally:
         if attached:
             user32.AttachThreadInput(cur_tid, fg_tid, False)
+    return ok
+
+
+def get_foreground_hwnd() -> int | None:
+    """Return the active foreground HWND on Windows, else None."""
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    hwnd = user32.GetForegroundWindow()
+    return int(hwnd) if hwnd else None
+
+
+def hwnd_pid(hwnd: int | None) -> int | None:
+    """Return the owning process ID for `hwnd` on Windows, else None."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    return int(pid.value) or None
+
+
+def restore_window_focus(prev_hwnd: int | None, *, own_pid: int | None = None, settle_s: float = 0.08) -> bool:
+    """Restore keyboard focus to `prev_hwnd` unless it belongs to Freefall's own GUI."""
+    if sys.platform != "win32" or not prev_hwnd:
+        return False
+    if own_pid is not None and hwnd_pid(prev_hwnd) == own_pid:
+        return False
+    if get_foreground_hwnd() == prev_hwnd:
+        return True
+    ok = activate_hwnd(prev_hwnd)
+    if ok and settle_s > 0:
+        time.sleep(settle_s)
     return ok
 
 

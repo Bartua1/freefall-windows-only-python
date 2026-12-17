@@ -28,6 +28,24 @@ class UserInputMonitor:
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._hook_thread_id: int | None = None
+        self._paused = False
+        self._resume_at = 0.0
+
+    def pause(self) -> None:
+        """Temporarily suppress user-input counting (e.g. while a confirmation popup is open)."""
+        self._paused = True
+
+    def resume(self, grace_s: float = 0.25) -> None:
+        """Re-enable user-input counting after an optional settle grace window."""
+        self._resume_at = time.monotonic() + max(0.0, float(grace_s))
+        self._paused = False
+
+    def is_paused(self, now: float | None = None) -> bool:
+        """Return True while paused or within the post-resume settle grace window."""
+        if self._paused:
+            return True
+        cur = time.monotonic() if now is None else now
+        return cur < self._resume_at
 
     def handle(self, kind: str, keycode: int | None, tagged: bool, now: float | None = None) -> None:
         if tagged:
@@ -37,6 +55,8 @@ class UserInputMonitor:
             if self.killswitch.on_escape(now) and self.on_kill:
                 self.on_kill()
                 return
+        if self.is_paused(now):
+            return
         self.last_user_input = now
         self.user_events += 1
         if self.on_user_input:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -14,7 +15,7 @@ from . import __version__, instant
 from ._win32 import ensure_dpi_aware
 from .act.backend import make_input_backend
 from .act.executor import Executor
-from .act.focus import find_windows_for_app, make_front_app
+from .act.focus import find_windows_for_app, get_foreground_hwnd, make_front_app, restore_window_focus
 from .act.interrupt import UserInputMonitor
 from .app_notes import AppNotes
 from .audio.faster_whisper_stt import discover_local_models, resolve_model_path
@@ -245,7 +246,18 @@ async def _run_once(
             target = resolve_command_target(cmd, latest)
             if target is not None:
                 print(f"[confirm-target] highlighting ({target['x']}, {target['y']}) on screen for {cmd.raw}")
-            return await confirm_with_target_highlight(cmd, verdict, latest, terminal_confirm)
+            prev_hwnd = get_foreground_hwnd() if sys.platform == "win32" else None
+            if monitor is not None:
+                monitor.pause()
+            ok = False
+            try:
+                ok = await confirm_with_target_highlight(cmd, verdict, latest, terminal_confirm)
+                return ok
+            finally:
+                if ok and prev_hwnd and sys.platform == "win32":
+                    await asyncio.to_thread(restore_window_focus, prev_hwnd, own_pid=os.getpid(), settle_s=0.08)
+                if monitor is not None:
+                    monitor.resume(grace_s=0.25)
 
         gate = SafetyGate(
             decider,
@@ -322,16 +334,20 @@ async def _run_once(
         app_notes = AppNotes.in_data_dir(cfg.resolved_data_dir()) if cfg.app_notes else None
 
         async def refresh_turn_elements(frame):
-            return await build_turn_element_table(
-                frame,
-                cap_backend=cap_backend,
-                display=display,
-                target_app=target_app,
-                ocr_enabled=cfg.ocr_grounding,
-                language=cfg.stt_language,
-                max_elements=cfg.ocr_max_elements,
-                on_log=print,
-            )
+            try:
+                return await build_turn_element_table(
+                    frame,
+                    cap_backend=cap_backend,
+                    display=display,
+                    target_app=target_app,
+                    ocr_enabled=cfg.ocr_grounding,
+                    language=cfg.stt_language,
+                    max_elements=cfg.ocr_max_elements,
+                    on_log=print,
+                )
+            except Exception as exc:
+                print(f"[ocr] error: {exc}")
+                return None
 
         brain = Brain(
             provider=provider,
