@@ -266,19 +266,18 @@ class TestNonActivatingConfirmMonitorAndBareUrl(unittest.TestCase):
         primary = DisplayGeometry(1, 0.0, 0.0, 1920.0, 1080.0, 1.0, True)
         rx, ry, rw, rh = confirm_win.compute_confirm_popup_rect(primary, None)
         self.assertEqual((rw, rh), (confirm_win.POPUP_W, confirm_win.POPUP_H))
-        self.assertEqual(rx, (1920 - rw) // 2)
-        self.assertEqual(ry, 44)
+        self.assertEqual(rx, 1920 - rw - 24)
+        self.assertEqual(ry, 24)
 
-        # Overlapping target at top-center pushes popup toward bottom of monitor
-        rx2, ry2, _, _ = confirm_win.compute_confirm_popup_rect(primary, (960, 100))
-        self.assertGreater(ry2, 500)
+        # Overlapping target at top-right pushes popup to top-left
+        rx2, ry2, _, _ = confirm_win.compute_confirm_popup_rect(primary, (1600, 80))
+        self.assertEqual((rx2, ry2), (24, 24))
 
-        # Secondary negative-origin monitor stays inside its bounds
+        # Secondary negative-origin monitor places popup top-right inside its bounds
         sec = DisplayGeometry(2, -1920.0, 0.0, 1920.0, 1080.0, 1.0, False)
         sx, sy, sw, sh = confirm_win.compute_confirm_popup_rect(sec, None)
-        self.assertLess(sx, 0)
-        self.assertGreaterEqual(sx, -1920)
-        self.assertGreaterEqual(sy, 0)
+        self.assertEqual(sx, -sw - 24)
+        self.assertEqual(sy, 24)
 
         allow_r, deny_r = confirm_win.popup_button_rects(sw, sh)
         self.assertLess(deny_r[2], allow_r[0])  # Deny strictly left of Allow, non-overlapping

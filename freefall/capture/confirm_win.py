@@ -36,8 +36,11 @@ WS_EX_NOACTIVATE = 0x08000000
 
 SW_SHOWNOACTIVATE = 4
 HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
+SWP_NOOWNERZORDER = 0x0200
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 WM_DESTROY = 0x0002
@@ -69,7 +72,7 @@ def compute_confirm_popup_rect(
     width: int = POPUP_W,
     height: int = POPUP_H,
 ) -> tuple[int, int, int, int]:
-    """Place the confirmation card top-center on `display`, dodging `target_xy`."""
+    """Place the confirmation card top-right on `display` (clear of Start Menu), dodging `target_xy`."""
     if display is not None:
         dx = int(round(display.x))
         dy = int(round(display.y))
@@ -80,16 +83,36 @@ def compute_confirm_popup_rect(
 
     w = min(int(width), max(260, dw - 24))
     h = min(int(height), max(140, dh - 24))
-    px = max(dx + 12, min(dx + dw - w - 12, dx + (dw - w) // 2))
-    py = max(dy + 12, min(dy + dh - h - 12, dy + 44))
+
+    def clamp_xy(cx: int, cy: int) -> tuple[int, int]:
+        rx = max(dx + 12, min(dx + dw - w - 12, cx))
+        ry = max(dy + 12, min(dy + dh - h - 12, cy))
+        return rx, ry
+
+    candidates = [
+        clamp_xy(dx + dw - w - 24, dy + 24),       # top-right (default: clear of Win10/11 Start Menu)
+        clamp_xy(dx + 24, dy + 24),                # top-left
+        clamp_xy(dx + dw - w - 24, dy + dh - h - 64),  # bottom-right
+        clamp_xy(dx + 24, dy + dh - h - 64),       # bottom-left
+    ]
+    px, py = candidates[0]
 
     if target_xy is not None:
         tx, ty = int(target_xy[0]), int(target_xy[1])
         pad = 48
-        if (px - pad) <= tx <= (px + w + pad) and (py - pad) <= ty <= (py + h + pad):
-            alt_y = max(dy + 12, min(dy + dh - h - 12, dy + dh - h - 64))
-            if abs(alt_y - ty) > abs(py - ty):
-                py = alt_y
+
+        def collides(cx: int, cy: int) -> bool:
+            return (cx - pad) <= tx <= (cx + w + pad) and (cy - pad) <= ty <= (cy + h + pad)
+
+        if collides(px, py):
+            clear = [c for c in candidates[1:] if not collides(*c)]
+            if clear:
+                px, py = clear[0]
+            else:
+                px, py = max(
+                    candidates,
+                    key=lambda c: (c[0] + w / 2 - tx) ** 2 + (c[1] + h / 2 - ty) ** 2,
+                )
 
     return px, py, w, h
 
@@ -241,6 +264,8 @@ def show_nonactivating_confirm_win(
     user32.DrawTextW.restype = ctypes.c_int
     user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
     user32.LoadCursorW.restype = wintypes.HANDLE
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
 
     gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
     gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
@@ -275,7 +300,12 @@ def show_nonactivating_confirm_win(
     gdi32.Rectangle.restype = wintypes.BOOL
 
     result: dict[str, Any] = {"approved": False, "error": None}
-    ui_state: dict[str, Any] = {"hover": None, "pressed": None}
+    ui_state: dict[str, Any] = {
+        "hover": None,
+        "pressed": None,
+        "drag_origin": None,
+        "win_pos": (px, py),
+    }
 
     def run_dialog() -> None:
         hinst = kernel32.GetModuleHandleW(None)
@@ -319,17 +349,55 @@ def show_nonactivating_confirm_win(
                 if stop_check is not None and stop_check():
                     result["approved"] = False
                     user32.PostQuitMessage(0)
+                    return 0
+                user32.SetWindowPos(
+                    h,
+                    wintypes.HWND(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
                 return 0
             if msg == WM_MOUSEMOVE:
+                if ui_state["drag_origin"] is not None:
+                    if int(wparam) & 0x0001:  # MK_LBUTTON
+                        pt = wintypes.POINT()
+                        if user32.GetCursorPos(ctypes.byref(pt)):
+                            sx0, sy0, wx0, wy0 = ui_state["drag_origin"]
+                            nx = wx0 + (int(pt.x) - sx0)
+                            ny = wy0 + (int(pt.y) - sy0)
+                            ui_state["win_pos"] = (nx, ny)
+                            user32.SetWindowPos(
+                                h,
+                                wintypes.HWND(HWND_TOPMOST),
+                                nx,
+                                ny,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                            )
+                        return 0
+                    ui_state["drag_origin"] = None
                 hov = hit_button(*_lparam_xy(int(lparam)))
                 if hov != ui_state["hover"]:
                     ui_state["hover"] = hov
                     user32.InvalidateRect(h, None, False)
                 return 0
             if msg == WM_LBUTTONDOWN:
-                ui_state["pressed"] = hit_button(*_lparam_xy(int(lparam)))
+                btn = hit_button(*_lparam_xy(int(lparam)))
+                ui_state["pressed"] = btn
+                if btn is None:
+                    pt = wintypes.POINT()
+                    if user32.GetCursorPos(ctypes.byref(pt)):
+                        wx0, wy0 = ui_state["win_pos"]
+                        ui_state["drag_origin"] = (int(pt.x), int(pt.y), int(wx0), int(wy0))
+                else:
+                    ui_state["drag_origin"] = None
                 return 0
             if msg == WM_LBUTTONUP:
+                ui_state["drag_origin"] = None
                 btn = hit_button(*_lparam_xy(int(lparam)))
                 pressed = ui_state["pressed"]
                 ui_state["pressed"] = None
@@ -476,10 +544,9 @@ def show_nonactivating_confirm_win(
                 py,
                 pw,
                 ph,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
             )
-            if stop_check is not None:
-                user32.SetTimer(hwnd, TIMER_STOP_ID, 100, None)
+            user32.SetTimer(hwnd, TIMER_STOP_ID, 150, None)
 
             msg = wintypes.MSG()
             while True:
